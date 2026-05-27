@@ -14307,9 +14307,27 @@ async function exportPlatformStep1And2() {
         }
     }
 
-    // --- محرك توليد الصور والـ PDF للمستندات (HTML-Based DOC) ---
     async function generateVisualViaIframe(htmlContent, originalFileName, format) {
-        if(typeof showToast === 'function') showToast("⏳ جاري التجهيز للتحويل، يرجى الانتظار...");
+        // 1. إنشاء شاشة التحميل (شريط التقدم)
+        const progressOverlay = document.createElement('div');
+        progressOverlay.id = 'pdfProgressOverlay';
+        progressOverlay.style.cssText = `
+            position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+            background: rgba(0,0,0,0.85); z-index: 999999;
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+            font-family: 'Segoe UI', Tahoma, sans-serif;
+        `;
+        progressOverlay.innerHTML = `
+            <div style="background: white; padding: 30px; border-radius: 15px; width: 80%; max-width: 400px; text-align: center;">
+                <h3 style="margin-top: 0; color: #2c3e50;">جاري تجهيز المستند ⏳</h3>
+                <p style="color: #7f8c8d; font-size: 14px; margin-bottom: 20px;">يرجى عدم إغلاق النافذة للحفاظ على دقة الملف...</p>
+                <div style="width: 100%; height: 12px; background: #eee; border-radius: 10px; overflow: hidden; margin-bottom: 10px;">
+                    <div id="pdfProgressBar" style="width: 0%; height: 100%; background: #27ae60; transition: width 0.3s ease;"></div>
+                </div>
+                <div id="pdfProgressText" style="font-weight: bold; color: #27ae60; font-size: 18px;">0%</div>
+            </div>
+        `;
+        document.body.appendChild(progressOverlay);
 
         let styleMatch = htmlContent.match(/<style[^>]*>([\s\S]*?)<\/style>/i);
         let originalStyle = styleMatch ? styleMatch[1] : '';
@@ -14320,20 +14338,22 @@ async function exportPlatformStep1And2() {
         bodyContent = bodyContent.replace(/<div class="?Section1"?[^>]*>/gi, '');
         bodyContent = bodyContent.replace(/<\/div>\s*$/i, '');
 
-        // معالجة الشعار ليعمل داخل الـ Canvas
+        // معالجة الشعار
         bodyContent = bodyContent.replace(/src=["']?OIP\.gif["']?/gi, 'src="https://i.ibb.co/6RS356SN/OIP.gif" crossorigin="anonymous"');
 
         const pages = bodyContent.split(/<br[^>]*class="?page-break"?[^>]*>|<br[^>]*style="?[^"]*page-break-before:\s*always[^"]*"?[^>]*>|<div[^>]*style="?[^"]*page-break-before:\s*always[^"]*"?[^>]*><\/div>/gi);
         const baseName = originalFileName.replace('.doc', '').replace('.docx', '');
 
         const generatedImagesAsFiles = []; 
-        const generatedImagesAsBase64 = []; 
+        
+        // تجهيز مكتبة PDF مسبقاً
+        const { jsPDF } = window.jspdf;
+        const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
 
         for (let i = 0; i < pages.length; i++) {
             let pageHtml = pages[i].trim();
             if (!pageHtml || pageHtml === '</div>') continue;
 
-            // تنظيف مسافات الطباعة ليناسب الموبايل
             pageHtml = pageHtml.replace(/margin-top:\s*[1-9]\d{2,}px/gi, 'margin-top: 30px');
             pageHtml = pageHtml.replace(/margin-bottom:\s*[1-9]\d{2,}px/gi, 'margin-bottom: 15px');
 
@@ -14374,44 +14394,55 @@ async function exportPlatformStep1And2() {
             doc.close();
 
             try {
-                // انتظار تحميل الصور (مثل الشعار)
                 const images = Array.from(doc.querySelectorAll('img'));
                 await Promise.all(images.map(img => {
                     if (img.complete) return Promise.resolve();
                     return new Promise((resolve) => { img.onload = resolve; img.onerror = resolve; });
                 }));
                 
-                await new Promise(r => setTimeout(r, 200)); // استقرار الـ DOM
+                await new Promise(r => setTimeout(r, 200)); 
 
                 const elementToCapture = doc.querySelector('.a4-page');
                 const canvas = await html2canvas(elementToCapture, { 
-                    scale: 4, // 🌟 تم رفع الدقة إلى 4 أضعاف لضمان وضوح النصوص في الموبايل
+                    scale: 3, // 3 يحافظ على دقة ممتازة جداً ويمنع انهيار هواتف الايفون
                     useCORS: true,       
                     backgroundColor: "#ffffff",
                     width: 794,
                     height: 1123,
-                    windowWidth: 794, // ضمان ثبات الأبعاد أثناء الالتقاط
+                    windowWidth: 794, 
                     windowHeight: 1123
                 });
 
-                // 🌟 استخدام صيغة PNG بدلاً من JPEG لأنها لا تضغط النصوص وتحافظ على حدتها
-                const imgData = canvas.toDataURL('image/png');
-
+                // استخدام JPEG بجودة عالية للـ PDF لتوفير الذاكرة، و PNG للصور الفردية
                 if (format === 'image') {
-                    const fileName = baseName + (pages.length > 1 ? `_صفحة${i+1}` : '') + '.png'; // تغيير الامتداد لـ png
+                    const imgData = canvas.toDataURL('image/png');
+                    const fileName = baseName + (pages.length > 1 ? `_صفحة${i+1}` : '') + '.png';
                     const res = await fetch(imgData);
                     const blob = await res.blob();
-                    const imageFile = new File([blob], fileName, { type: 'image/png' });
-                    generatedImagesAsFiles.push(imageFile);
+                    generatedImagesAsFiles.push(new File([blob], fileName, { type: 'image/png' }));
                 } else if (format === 'pdf') {
-                    generatedImagesAsBase64.push(imgData);
+                    const imgData = canvas.toDataURL('image/jpeg', 1.0);
+                    if (i > 0) pdf.addPage();
+                    pdf.addImage(imgData, 'JPEG', 0, 0, 210, 297, undefined, 'FAST');
                 }
+
+                // *** السطر الأهم: تفريغ الذاكرة (Canvas) بقوة بعد كل صفحة ***
+                canvas.width = 0;
+                canvas.height = 0;
 
             } catch(e) {
                 console.error("خطأ في تكوين الصفحة:", e);
             } finally {
                 document.body.removeChild(iframe);
             }
+
+            // *** تحديث شريط التقدم وإعطاء المتصفح استراحة (Yield) لمعالجة الرام ***
+            let percent = Math.round(((i + 1) / pages.length) * 100);
+            document.getElementById('pdfProgressBar').style.width = percent + '%';
+            document.getElementById('pdfProgressText').innerText = percent + '%';
+            
+            // التوقف لمدة نصف ثانية لإجبار المتصفح على رسم التحديث وتفريغ المهملات من الرام
+            await new Promise(r => setTimeout(r, 500)); 
         }
 
         // --- المعالجة النهائية بعد التحويل ---
@@ -14424,16 +14455,9 @@ async function exportPlatformStep1And2() {
                 }
             } catch (e) { console.log("تم إلغاء المشاركة"); }
             
-        } else if (format === 'pdf' && generatedImagesAsBase64.length > 0) {
-            if(typeof showToast === 'function') showToast("⏳ جاري دمج الصفحات في ملف PDF...");
-            
-            const { jsPDF } = window.jspdf;
-            const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-
-            for (let i = 0; i < generatedImagesAsBase64.length; i++) {
-                if (i > 0) pdf.addPage();
-                pdf.addImage(generatedImagesAsBase64[i], 'PNG', 0, 0, 210, 297, undefined, 'FAST');
-            }
+        } else if (format === 'pdf') {
+            document.getElementById('pdfProgressText').innerText = "جاري الحفظ والمشاركة...";
+            await new Promise(r => setTimeout(r, 300));
 
             const pdfBlob = pdf.output('blob');
             const pdfFile = new File([pdfBlob], baseName + '.pdf', { type: 'application/pdf' });
@@ -14442,11 +14466,15 @@ async function exportPlatformStep1And2() {
                 if (navigator.share) await navigator.share({ files: [pdfFile], title: baseName });
                 else triggerDownloadFallback(URL.createObjectURL(pdfBlob), pdfFile.name);
             } catch (e) { console.log("تم إلغاء المشاركة"); }
-            
         } else {
             alert("حدث خطأ أثناء معالجة المستند.");
         }
+
+        // إخفاء شاشة التحميل في النهاية
+        const overlay = document.getElementById('pdfProgressOverlay');
+        if (overlay) document.body.removeChild(overlay);
     }
+
 })();
 </script>
 <script>
